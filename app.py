@@ -69,7 +69,7 @@ def stance_cell_html(item):
     label = item.get("bi_stance", "Hold")
     reason = item.get("bi_reasoning", "")
     l_low = label.lower()
-    if "strong buy" in l_low or "accumulate" in l_low:
+    if "strong buy" in l_low or "accumulate" in l_low or "overweight" in l_low or "park" in l_low:
         b_bg, b_fg, b_bd = "rgba(16,185,129,0.18)", "#34D399", "rgba(16,185,129,0.45)"
     elif "trim" in l_low or "avoid" in l_low or "elevated fear" in l_low or "cautious" in l_low:
         b_bg, b_fg, b_bd = "rgba(239,68,68,0.18)", "#F87171", "rgba(239,68,68,0.45)"
@@ -298,8 +298,8 @@ with col_h2:
             """
             * **BI Stance:** Combines ETF-proxied **P/E**, **200-DMA trend**, **1M/3M momentum**, and **1Y Sharpe**.
             * **CAGR:** Compound Annual Growth Rate anchored to exact historical dates (`(End/Start)^(1/Years) - 1`).
-            * **Debt Category Calls:** Built from multi-scheme category averages, typical duration, yield-curve spread, and holding-period fit (e.g., Liquid/Short-Term for overnight–6M liquidity vs. Corporate/Gilt for longer/rate-cycle horizons).
-            * **Sharpe (1Y):** `(1Y Return - Risk-Free Rate) / 1Y Annualized Volatility` (return-asset metric; omitted on VIX).
+            * **Since Inception:** Annualized **CAGR** when $\ge 1$ year of NAV history is available, or **cumulative %** when $< 1$ year.
+            * **Debt Category Calls:** Built from multi-scheme category averages, typical duration, yield-curve spread, real yield (`10Y G-Sec - CPI`), and horizon fit.
             """
         )
 
@@ -546,6 +546,8 @@ with tab3:
     section_header("Indian Sovereign Yield Curve & Spreads", as_of_label)
     repo_r = float(macro.get("rbi_repo_rate", 6.50))
     gsec_10y = float(macro.get("india_10y_gsec_approx", 6.85))
+    cpi_r = float(macro.get("cpi_inflation_approx", 4.50))
+    real_y = round(gsec_10y - cpi_r, 2)
     tbill_3m = round(repo_r + 0.05, 2)
     gsec_1y = round(repo_r + 0.15, 2)
     gsec_5y = round(repo_r + (gsec_10y - repo_r) * 0.65, 2)
@@ -557,7 +559,11 @@ with tab3:
     c_left, c_right = st.columns([1.2, 1.8])
     with c_left:
         st.dataframe(curve_df, use_container_width=True, hide_index=True)
-        st.caption(f"10Y – Repo Spread: **+{gsec_10y - repo_r:.2f}%** | 10Y – 1Y Slope: **+{gsec_10y - gsec_1y:.2f}%**")
+        st.caption(
+            f"10Y – Repo Spread: **+{gsec_10y - repo_r:.2f}%** | "
+            f"10Y – 1Y Slope: **+{gsec_10y - gsec_1y:.2f}%** | "
+            f"Est. Real Yield (10Y – CPI): **{real_y:+.2f}%**"
+        )
     with c_right:
         fig_yc = px.line(
             curve_df, x="Tenor", y="Yield (%)", markers=True,
@@ -567,19 +573,33 @@ with tab3:
         st.plotly_chart(fig_yc, use_container_width=True)
 
     section_header("AMFI Debt Category Averages, Duration & BI Playbook", as_of_label)
+    horizon_filter = st.radio(
+        "Filter by Horizon / Objective",
+        ["All Horizons", "Overnight – 6M", "1Y – 3Y", "3Y – 5Y+ Rate Play"],
+        horizontal=True,
+    )
+
     with st.expander("📘 How BI Determines Debt Category Calls & Entry/Exit Logic"):
         st.markdown(
             """
-            * **Category Average vs. Single Scheme:** Each category aggregates multiple Direct–Growth schemes to reduce single-fund bias and highlight category-wide momentum (**1W–1Y**), multi-year compounding (**3Y/5Y CAGR**), and **Since Inception** returns.
-            * **Duration & Horizon Fit:** Short-tenor/low-sensitivity buckets (**Liquid, Money Market, Short Duration**) fit **overnight to 6-month** liquidity/tactical parking or short horizons, while longer-duration buckets (**Corporate Bond, Banking & PSU, Gilt**) carry higher rate sensitivity and suit longer or rate-cycle-aligned horizons.
-            * **Entry & Exit Discipline:** Entry improves when yields/carry are attractive and curve/rate risk aligns with horizon; exit/trim triggers on yield spikes (for duration), spread compression, or liquidity needs.
+            * **Category Average vs. Single Scheme:** Each category aggregates multiple Direct–Growth schemes to reduce single-fund bias and highlight category-wide momentum (**1W–1Y**), multi-year compounding (**3Y/5Y CAGR**), and **Since Inception** returns (annualized CAGR when $\ge 1$ yr history, cumulative % when $< 1$ yr).
+            * **Duration & Horizon Fit:** Short-tenor/low-sensitivity buckets (**Liquid, Money Market, Short Duration**) fit **overnight to 6-month** cash/tactical parking or short horizons, while longer-duration buckets (**Corporate Bond, Banking & PSU, Gilt**) carry higher rate sensitivity and suit longer or rate-cycle-aligned horizons.
+            * **Entry & Exit Discipline:** Entry improves when yields/carry and real-rate cushion (`10Y G-Sec - CPI`) are attractive and curve/rate risk aligns with horizon; exit/trim triggers on yield spikes (for duration), spread compression, or liquidity needs.
             """
         )
 
-    if debt_cats:
+    filtered_cats = (
+        debt_cats
+        if horizon_filter == "All Horizons"
+        else [dc for dc in debt_cats if dc.get("horizon_bucket") == horizon_filter]
+    )
+
+    if filtered_cats:
         cat_rows = []
-        for dc in debt_cats:
+        for dc in filtered_cats:
             stance_item = {"bi_stance": dc.get("bi_call", "Hold"), "bi_reasoning": dc.get("bi_note", "")}
+            si_mode = dc.get("since_inception_mode", "")
+            si_sub = f"<div style='font-size:10px;color:#94A3B8;'>{si_mode}</div>" if si_mode else ""
             cat_rows.append(
                 f"<tr>"
                 f"<td><span class='badge'>{dc.get('category', '')}</span><div style='font-size:10.5px;color:#94A3B8;margin-top:2px;'>{dc.get('schemes_count', 0)} funds</div></td>"
@@ -592,7 +612,7 @@ with tab3:
                 f"<td class='num'>{pct_badge_html(dc.get('1Y'))}</td>"
                 f"<td class='num'>{pct_badge_html(dc.get('3Y_CAGR'))}</td>"
                 f"<td class='num'>{pct_badge_html(dc.get('5Y_CAGR'))}</td>"
-                f"<td class='num'>{pct_badge_html(dc.get('since_inception'))}</td>"
+                f"<td class='num'>{pct_badge_html(dc.get('since_inception'))}{si_sub}</td>"
                 f"<td>{stance_cell_html(stance_item)}</td>"
                 f"<td class='wrap' style='font-size:11.5px;color:#CBD5E1;'>"
                 f"<div><strong style='color:#34D399;'>In:</strong> {dc.get('entry_point', '')}</div>"
@@ -628,10 +648,17 @@ with tab3:
             unsafe_allow_html=True,
         )
 
-        if debt_schemes:
+        filtered_schemes = (
+            debt_schemes
+            if horizon_filter == "All Horizons"
+            else [s for s in debt_schemes if s.get("category") in {dc.get("category") for dc in filtered_cats}]
+        )
+        if filtered_schemes:
             with st.expander("🔎 Underlying Direct-Growth Schemes Used in Category Averages"):
                 mf_rows = []
-                for f in debt_schemes:
+                for f in filtered_schemes:
+                    s_mode = f.get("since_inception_mode") or ""
+                    s_tag = f" <span style='color:#94A3B8;font-size:10px;'>({s_mode})</span>" if s_mode else ""
                     mf_rows.append(
                         f"<tr>"
                         f"<td><span class='badge'>{f.get('category', '')}</span></td>"
@@ -641,7 +668,7 @@ with tab3:
                         f"<td class='num'>{pct_badge_html(f.get('1M'))}</td>"
                         f"<td class='num'>{pct_badge_html(f.get('1Y'))}</td>"
                         f"<td class='num'>{pct_badge_html(f.get('3Y_CAGR'))}</td>"
-                        f"<td class='num'>{pct_badge_html(f.get('since_inception'))}</td>"
+                        f"<td class='num'>{pct_badge_html(f.get('since_inception'))}{s_tag}</td>"
                         f"</tr>"
                     )
                 st.markdown(
@@ -667,7 +694,7 @@ with tab3:
                     unsafe_allow_html=True,
                 )
     else:
-        st.info("No AMFI debt category averages loaded yet. Click **🔄 Refresh Live Data & AI** in the sidebar.")
+        st.info("No AMFI debt categories match this filter or snapshot yet. Click **🔄 Refresh Live Data & AI** in the sidebar.")
 
 with tab4:
     section_header("Global Markets", as_of_label)
