@@ -36,18 +36,81 @@ VALUATION_PROXIES = {
     "^HSI": ["EWH"],
 }
 
-# Verified search queries for genuine Direct Plan - Growth Indian Debt & Liquid Funds
-DEBT_FUND_QUERIES = [
-    {"category": "Liquid", "query": "HDFC Liquid Fund"},
-    {"category": "Liquid", "query": "ICICI Prudential Liquid Fund"},
-    {"category": "Money Market", "query": "HDFC Money Market Fund"},
-    {"category": "Low Duration", "query": "SBI Magnum Low Duration Fund"},
-    {"category": "Short Duration", "query": "HDFC Short Term Debt Fund"},
-    {"category": "Short Duration", "query": "ICICI Prudential Short Term Fund"},
-    {"category": "Corporate Bond", "query": "Aditya Birla Sun Life Corporate Bond Fund"},
-    {"category": "Banking & PSU", "query": "Axis Banking & PSU Debt Fund"},
-    {"category": "Gilt / Long Dur.", "query": "SBI Magnum Gilt Fund"},
-    {"category": "Gilt / Long Dur.", "query": "ICICI Prudential Gilt Fund"},
+# Multi-scheme basket per debt category so category averages reduce single-fund bias
+DEBT_CATEGORY_CONFIG = [
+    {
+        "category": "Liquid",
+        "avg_duration": "~0.15 yrs",
+        "horizon_fit": "Overnight – 6M (Cash / Liquidity)",
+        "entry_point": "Anytime for short-term cash or pending STP; best when short rates are firm.",
+        "exit_point": "When deploying into target allocation or meeting near-term cash outflows.",
+        "queries": [
+            "HDFC Liquid Fund",
+            "ICICI Prudential Liquid Fund",
+            "SBI Liquid Fund",
+            "Nippon India Liquid Fund",
+        ],
+    },
+    {
+        "category": "Money Market",
+        "avg_duration": "~0.60 yrs",
+        "horizon_fit": "3M – 12M (Short Surplus)",
+        "entry_point": "When 3M–1Y money-market/T-bill yields sit well above Liquid with low NAV swing.",
+        "exit_point": "If short-term yields fall sharply or liquidity need is immediate (<1 month).",
+        "queries": [
+            "HDFC Money Market Fund",
+            "ICICI Prudential Money Market Fund",
+            "Aditya Birla Sun Life Money Manager Fund",
+        ],
+    },
+    {
+        "category": "Short Duration",
+        "avg_duration": "~2.20 yrs",
+        "horizon_fit": "Overnight – 6M (Tactical) / 1–3Y (Core)",
+        "entry_point": "When 1Y–3Y accrual is attractive and rate-hike shock risk is moderate.",
+        "exit_point": "If yields spike abruptly causing MTM dips, or if zero-volatility cash is needed.",
+        "queries": [
+            "HDFC Short Term Debt Fund",
+            "ICICI Prudential Short Term Fund",
+            "Axis Short Duration Fund",
+        ],
+    },
+    {
+        "category": "Corporate Bond",
+        "avg_duration": "~3.50 yrs",
+        "horizon_fit": "2Y – 4Y+ (AAA Accrual & Spread)",
+        "entry_point": "When AAA corporate spreads over G-Secs are wide and rate outlook is steady/soft.",
+        "exit_point": "When credit spreads compress tightly or investment horizon drops below 18 months.",
+        "queries": [
+            "Aditya Birla Sun Life Corporate Bond Fund",
+            "HDFC Corporate Bond Fund",
+            "ICICI Prudential Corporate Bond Fund",
+        ],
+    },
+    {
+        "category": "Banking & PSU",
+        "avg_duration": "~3.20 yrs",
+        "horizon_fit": "1.5Y – 4Y (High-Grade Institutional)",
+        "entry_point": "When PSU/bank bond yields offer healthy carry over repo with strong liquidity.",
+        "exit_point": "When yield curve flattens or duration risk exceeds client comfort.",
+        "queries": [
+            "Axis Banking & PSU Debt Fund",
+            "SBI Banking and PSU Fund",
+            "HDFC Banking and PSU Debt Fund",
+        ],
+    },
+    {
+        "category": "Gilt / Long Dur.",
+        "avg_duration": "~7.50 yrs",
+        "horizon_fit": "3Y – 5Y+ (Rate-Cycle / Sovereign Play)",
+        "entry_point": "When sovereign yields are elevated/peaking or rate-easing cycle is ahead.",
+        "exit_point": "After strong yield rallies (rate cuts priced in) or if inflation/fiscal risks rise.",
+        "queries": [
+            "SBI Magnum Gilt Fund",
+            "ICICI Prudential Gilt Fund",
+            "HDFC Gilt Fund",
+        ],
+    },
 ]
 
 
@@ -286,7 +349,17 @@ def analyze_ticker(name, ticker, category, rf_rate=0.068):
         return None, None
 
 
-def _calc_mfapi_return(nav_rows, days_back):
+def _parse_mfapi_date(d_str):
+    for fmt in ("%d-%m-%Y", "%d/%m/%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(d_str.strip(), fmt)
+        except Exception:
+            continue
+    return None
+
+
+def _nav_return_by_days(nav_rows, days_back):
+    """Computes return over `days_back` trading days (newest-first list)."""
     if not nav_rows or len(nav_rows) <= days_back:
         return None
     try:
@@ -299,8 +372,63 @@ def _calc_mfapi_return(nav_rows, days_back):
         return None
 
 
-def _resolve_direct_growth_code(query, headers):
-    """Searches MFapi.in by scheme name and picks the Direct Plan - Growth option."""
+def _nav_cagr_by_years(nav_rows, years):
+    """Computes annualized return (CAGR) over `years` using date matching when possible."""
+    if not nav_rows or len(nav_rows) < 30:
+        return None
+    try:
+        latest_val = float(nav_rows[0]["nav"])
+        latest_dt = _parse_mfapi_date(nav_rows[0].get("date", ""))
+        if latest_val <= 0:
+            return None
+
+        past_val = None
+        if latest_dt:
+            cutoff = latest_dt - timedelta(days=int(365.25 * years))
+            for row in nav_rows:
+                dt = _parse_mfapi_date(row.get("date", ""))
+                if dt and dt <= cutoff:
+                    past_val = float(row["nav"])
+                    break
+
+        if past_val is None:
+            idx = int(252 * years)
+            if len(nav_rows) <= idx:
+                return None
+            past_val = float(nav_rows[idx]["nav"])
+
+        if past_val <= 0:
+            return None
+        return round(((latest_val / past_val) ** (1 / years) - 1) * 100, 2)
+    except Exception:
+        return None
+
+
+def _since_inception_return(nav_rows):
+    """Returns annualized CAGR if history >= 1 year, else cumulative return from oldest available NAV."""
+    if not nav_rows or len(nav_rows) < 2:
+        return None
+    try:
+        latest_val = float(nav_rows[0]["nav"])
+        oldest_val = float(nav_rows[-1]["nav"])
+        if latest_val <= 0 or oldest_val <= 0:
+            return None
+
+        dt_new = _parse_mfapi_date(nav_rows[0].get("date", ""))
+        dt_old = _parse_mfapi_date(nav_rows[-1].get("date", ""))
+        if dt_new and dt_old:
+            days = (dt_new - dt_old).days
+            if days >= 365:
+                yrs = days / 365.25
+                return round(((latest_val / oldest_val) ** (1 / yrs) - 1) * 100, 2)
+        return round(((latest_val / oldest_val) - 1) * 100, 2)
+    except Exception:
+        return None
+
+
+def _resolve_direct_growth_codes(query, headers, limit=2):
+    """Finds up to `limit` Direct Plan - Growth scheme codes matching `query`."""
+    codes = []
     try:
         resp = requests.get(
             "https://api.mfapi.in/mf/search",
@@ -309,11 +437,13 @@ def _resolve_direct_growth_code(query, headers):
             timeout=12,
         )
         if resp.status_code != 200:
-            return None
+            return codes
         matches = resp.json() or []
-        # Strict match: must include 'direct' and 'growth', excluding 'idcw', 'dividend', 'bonus'
         for m in matches:
             nm = m.get("schemeName", "").lower()
+            code = str(m.get("schemeCode", "")).strip()
+            if not code:
+                continue
             if (
                 "direct" in nm
                 and "growth" in nm
@@ -321,60 +451,135 @@ def _resolve_direct_growth_code(query, headers):
                 and "dividend" not in nm
                 and "bonus" not in nm
             ):
-                return str(m.get("schemeCode"))
-        # Secondary match: any Growth plan matching query
-        for m in matches:
-            nm = m.get("schemeName", "").lower()
-            if "growth" in nm and "idcw" not in nm and "dividend" not in nm:
-                return str(m.get("schemeCode"))
+                if code not in codes:
+                    codes.append(code)
+                if len(codes) >= limit:
+                    break
     except Exception as e:
         print(f"MFapi search error for '{query}': {e}")
-    return None
+    return codes
 
 
-def fetch_amfi_debt_funds():
-    """Dynamically resolves and fetches genuine Direct-Growth Indian Debt & Liquid Mutual Funds."""
-    results = []
+def _safe_avg(values):
+    clean = [float(v) for v in values if v is not None and not pd.isna(v)]
+    if not clean:
+        return None
+    return round(float(np.mean(clean)), 2)
+
+
+def _compute_debt_category_bi_call(cat_name, r_1m, r_1y, spread_10y_repo):
+    if cat_name == "Liquid":
+        return "Park / Tactical", "High liquidity & safety; ideal for overnight–6M cash"
+    if cat_name == "Money Market":
+        return "Accumulate (Short)", "Captures short-end carry with minimal rate shock"
+    if cat_name == "Short Duration":
+        if r_1y is not None and r_1y >= 6.5:
+            return "Overweight (Short/Mid)", "Steady accrual & balanced duration for short-to-medium horizons"
+        return "Accumulate", "Balanced carry with controlled rate sensitivity"
+    if cat_name in ["Corporate Bond", "Banking & PSU"]:
+        if spread_10y_repo >= 0.40:
+            return "Accumulate (AAA)", "Attracts carry + spread with moderate duration"
+        return "Hold / Selective", "Focus on high-grade AAA/sovereign-backed accrual"
+    if cat_name == "Gilt / Long Dur.":
+        if spread_10y_repo >= 0.50:
+            return "Tactical / Rate Play", "High duration sensitivity; size for rate-cycle view only"
+        return "Cautious / Duration Risk", "High rate volatility; avoid for <6M or conservative cash"
+    return "Neutral", "Monitor rate & yield curve trend"
+
+
+def fetch_amfi_debt_categories(macro_manual=None):
+    """Builds debt category averages (not single-fund bias) across Liquid, Short, Corporate, PSU & Gilt."""
+    macro_manual = macro_manual or {}
+    repo_r = float(macro_manual.get("rbi_repo_rate", 6.50))
+    gsec_10y = float(macro_manual.get("india_10y_gsec_approx", 6.85))
+    spread_10y_repo = round(gsec_10y - repo_r, 2)
+
     headers = {"User-Agent": "Mozilla/5.0"}
+    category_summaries = []
+    scheme_samples = []
 
-    for item in DEBT_FUND_QUERIES:
-        query = item["query"]
-        code = _resolve_direct_growth_code(query, headers)
-        if not code:
-            continue
-        try:
-            resp = requests.get(f"https://api.mfapi.in/mf/{code}", headers=headers, timeout=12)
-            if resp.status_code != 200:
-                continue
-            payload = resp.json()
-            meta = payload.get("meta", {})
-            nav_data = payload.get("data", [])
-            if not nav_data:
-                continue
+    for cfg in DEBT_CATEGORY_CONFIG:
+        cat_name = cfg["category"]
+        scheme_metrics = []
+        seen_codes = set()
 
-            latest_nav = round(float(nav_data[0]["nav"]), 4)
-            nav_date = nav_data[0].get("date", "")
-            raw_name = meta.get("scheme_name", query)
-            clean_name = re.sub(
-                r"\s*-\s*Direct\s*(Plan)?\s*-\s*Growth.*$", "", raw_name, flags=re.I
-            ).strip()
+        for q in cfg.get("queries", []):
+            codes = _resolve_direct_growth_codes(q, headers, limit=1)
+            for code in codes:
+                if code in seen_codes:
+                    continue
+                seen_codes.add(code)
+                try:
+                    resp = requests.get(f"https://api.mfapi.in/mf/{code}", headers=headers, timeout=12)
+                    if resp.status_code != 200:
+                        continue
+                    payload = resp.json()
+                    meta = payload.get("meta", {})
+                    nav_data = payload.get("data", [])
+                    if not nav_data:
+                        continue
 
-            results.append({
-                "category": item["category"],
-                "scheme_code": code,
-                "scheme_name": f"{clean_name} (Direct - Growth)",
-                "nav": latest_nav,
-                "nav_date": nav_date,
-                "1W": _calc_mfapi_return(nav_data, 5),
-                "1M": _calc_mfapi_return(nav_data, 21),
-                "3M": _calc_mfapi_return(nav_data, 63),
-                "6M": _calc_mfapi_return(nav_data, 126),
-                "1Y": _calc_mfapi_return(nav_data, 252),
+                    latest_nav = round(float(nav_data[0]["nav"]), 4)
+                    nav_date = nav_data[0].get("date", "")
+                    raw_name = meta.get("scheme_name", q)
+                    clean_name = re.sub(
+                        r"\s*-\s*Direct\s*(Plan)?\s*-\s*Growth.*$", "", raw_name, flags=re.I
+                    ).strip()
+
+                    m = {
+                        "category": cat_name,
+                        "scheme_name": f"{clean_name} (Direct - Growth)",
+                        "nav": latest_nav,
+                        "nav_date": nav_date,
+                        "1W": _nav_return_by_days(nav_data, 5),
+                        "1M": _nav_return_by_days(nav_data, 21),
+                        "3M": _nav_return_by_days(nav_data, 63),
+                        "6M": _nav_return_by_days(nav_data, 126),
+                        "1Y": _nav_return_by_days(nav_data, 252),
+                        "3Y_CAGR": _nav_cagr_by_years(nav_data, 3),
+                        "5Y_CAGR": _nav_cagr_by_years(nav_data, 5),
+                        "since_inception": _since_inception_return(nav_data),
+                    }
+                    scheme_metrics.append(m)
+                    scheme_samples.append(m)
+                except Exception as e:
+                    print(f"MFapi debt scheme error ({q} / {code}): {e}")
+
+        if scheme_metrics:
+            avg_1w = _safe_avg([s["1W"] for s in scheme_metrics])
+            avg_1m = _safe_avg([s["1M"] for s in scheme_metrics])
+            avg_3m = _safe_avg([s["3M"] for s in scheme_metrics])
+            avg_6m = _safe_avg([s["6M"] for s in scheme_metrics])
+            avg_1y = _safe_avg([s["1Y"] for s in scheme_metrics])
+            avg_3y = _safe_avg([s["3Y_CAGR"] for s in scheme_metrics])
+            avg_5y = _safe_avg([s["5Y_CAGR"] for s in scheme_metrics])
+            avg_si = _safe_avg([s["since_inception"] for s in scheme_metrics])
+            latest_dates = [s["nav_date"] for s in scheme_metrics if s.get("nav_date")]
+            latest_dt_str = latest_dates[0] if latest_dates else "—"
+
+            bi_call, bi_note = _compute_debt_category_bi_call(cat_name, avg_1m, avg_1y, spread_10y_repo)
+
+            category_summaries.append({
+                "category": cat_name,
+                "schemes_count": len(scheme_metrics),
+                "avg_duration": cfg["avg_duration"],
+                "horizon_fit": cfg["horizon_fit"],
+                "latest_nav_date": latest_dt_str,
+                "1W": avg_1w,
+                "1M": avg_1m,
+                "3M": avg_3m,
+                "6M": avg_6m,
+                "1Y": avg_1y,
+                "3Y_CAGR": avg_3y,
+                "5Y_CAGR": avg_5y,
+                "since_inception": avg_si,
+                "bi_call": bi_call,
+                "bi_note": bi_note,
+                "entry_point": cfg["entry_point"],
+                "exit_point": cfg["exit_point"],
             })
-        except Exception as e:
-            print(f"MFapi fetch error for {query} ({code}): {e}")
 
-    return results
+    return category_summaries, scheme_samples
 
 
 def fetch_rss_news(rss_config, max_per_feed=6):
@@ -404,6 +609,7 @@ def run_fetch():
         "updated_at_ist": datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST"),
         "macro_manual": cfg.get("macro_manual", {}),
         "markets": {},
+        "amfi_debt_categories": [],
         "amfi_debt_funds": [],
         "raw_news": {},
         "verified_news": [],
@@ -438,8 +644,10 @@ def run_fetch():
         except Exception as e:
             print(f"Gold INR calculation error: {e}")
 
-    print("Fetching AMFI Indian Debt & Liquid Mutual Fund NAVs...")
-    snapshot["amfi_debt_funds"] = fetch_amfi_debt_funds()
+    print("Fetching AMFI Indian Debt Category Averages & Constituent Schemes...")
+    cat_avgs, scheme_list = fetch_amfi_debt_categories(cfg.get("macro_manual", {}))
+    snapshot["amfi_debt_categories"] = cat_avgs
+    snapshot["amfi_debt_funds"] = scheme_list
 
     print("Fetching Tier-1 RSS news feeds...")
     snapshot["raw_news"] = fetch_rss_news(cfg.get("rss_feeds", {}))
