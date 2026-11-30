@@ -36,11 +36,11 @@ VALUATION_PROXIES = {
     "^HSI": ["EWH"],
 }
 
-# Multi-scheme basket per debt category so category averages reduce single-fund bias
 DEBT_CATEGORY_CONFIG = [
     {
         "category": "Liquid",
         "avg_duration": "~0.15 yrs",
+        "horizon_bucket": "Overnight – 6M",
         "horizon_fit": "Overnight – 6M (Cash / Liquidity)",
         "entry_point": "Anytime for short-term cash or pending STP; best when short rates are firm.",
         "exit_point": "When deploying into target allocation or meeting near-term cash outflows.",
@@ -54,7 +54,8 @@ DEBT_CATEGORY_CONFIG = [
     {
         "category": "Money Market",
         "avg_duration": "~0.60 yrs",
-        "horizon_fit": "3M – 12M (Short Surplus)",
+        "horizon_bucket": "Overnight – 6M",
+        "horizon_fit": "Overnight – 6M / 3M–12M (Short Surplus)",
         "entry_point": "When 3M–1Y money-market/T-bill yields sit well above Liquid with low NAV swing.",
         "exit_point": "If short-term yields fall sharply or liquidity need is immediate (<1 month).",
         "queries": [
@@ -66,6 +67,7 @@ DEBT_CATEGORY_CONFIG = [
     {
         "category": "Short Duration",
         "avg_duration": "~2.20 yrs",
+        "horizon_bucket": "1Y – 3Y",
         "horizon_fit": "Overnight – 6M (Tactical) / 1–3Y (Core)",
         "entry_point": "When 1Y–3Y accrual is attractive and rate-hike shock risk is moderate.",
         "exit_point": "If yields spike abruptly causing MTM dips, or if zero-volatility cash is needed.",
@@ -78,6 +80,7 @@ DEBT_CATEGORY_CONFIG = [
     {
         "category": "Corporate Bond",
         "avg_duration": "~3.50 yrs",
+        "horizon_bucket": "1Y – 3Y",
         "horizon_fit": "2Y – 4Y+ (AAA Accrual & Spread)",
         "entry_point": "When AAA corporate spreads over G-Secs are wide and rate outlook is steady/soft.",
         "exit_point": "When credit spreads compress tightly or investment horizon drops below 18 months.",
@@ -90,6 +93,7 @@ DEBT_CATEGORY_CONFIG = [
     {
         "category": "Banking & PSU",
         "avg_duration": "~3.20 yrs",
+        "horizon_bucket": "1Y – 3Y",
         "horizon_fit": "1.5Y – 4Y (High-Grade Institutional)",
         "entry_point": "When PSU/bank bond yields offer healthy carry over repo with strong liquidity.",
         "exit_point": "When yield curve flattens or duration risk exceeds client comfort.",
@@ -102,6 +106,7 @@ DEBT_CATEGORY_CONFIG = [
     {
         "category": "Gilt / Long Dur.",
         "avg_duration": "~7.50 yrs",
+        "horizon_bucket": "3Y – 5Y+ Rate Play",
         "horizon_fit": "3Y – 5Y+ (Rate-Cycle / Sovereign Play)",
         "entry_point": "When sovereign yields are elevated/peaking or rate-easing cycle is ahead.",
         "exit_point": "After strong yield rallies (rate cuts priced in) or if inflation/fiscal risks rise.",
@@ -359,7 +364,6 @@ def _parse_mfapi_date(d_str):
 
 
 def _nav_return_by_days(nav_rows, days_back):
-    """Computes return over `days_back` trading days (newest-first list)."""
     if not nav_rows or len(nav_rows) <= days_back:
         return None
     try:
@@ -373,7 +377,6 @@ def _nav_return_by_days(nav_rows, days_back):
 
 
 def _nav_cagr_by_years(nav_rows, years):
-    """Computes annualized return (CAGR) over `years` using date matching when possible."""
     if not nav_rows or len(nav_rows) < 30:
         return None
     try:
@@ -404,15 +407,15 @@ def _nav_cagr_by_years(nav_rows, years):
         return None
 
 
-def _since_inception_return(nav_rows):
-    """Returns annualized CAGR if history >= 1 year, else cumulative return from oldest available NAV."""
+def _since_inception_detail(nav_rows):
+    """Returns (value, mode) where mode is 'CAGR' if >=1 yr history else 'Cum.'."""
     if not nav_rows or len(nav_rows) < 2:
-        return None
+        return None, None
     try:
         latest_val = float(nav_rows[0]["nav"])
         oldest_val = float(nav_rows[-1]["nav"])
         if latest_val <= 0 or oldest_val <= 0:
-            return None
+            return None, None
 
         dt_new = _parse_mfapi_date(nav_rows[0].get("date", ""))
         dt_old = _parse_mfapi_date(nav_rows[-1].get("date", ""))
@@ -420,14 +423,13 @@ def _since_inception_return(nav_rows):
             days = (dt_new - dt_old).days
             if days >= 365:
                 yrs = days / 365.25
-                return round(((latest_val / oldest_val) ** (1 / yrs) - 1) * 100, 2)
-        return round(((latest_val / oldest_val) - 1) * 100, 2)
+                return round(((latest_val / oldest_val) ** (1 / yrs) - 1) * 100, 2), "CAGR"
+        return round(((latest_val / oldest_val) - 1) * 100, 2), "Cum."
     except Exception:
-        return None
+        return None, None
 
 
-def _resolve_direct_growth_codes(query, headers, limit=2):
-    """Finds up to `limit` Direct Plan - Growth scheme codes matching `query`."""
+def _resolve_direct_growth_codes(query, headers, limit=1):
     codes = []
     try:
         resp = requests.get(
@@ -467,7 +469,7 @@ def _safe_avg(values):
     return round(float(np.mean(clean)), 2)
 
 
-def _compute_debt_category_bi_call(cat_name, r_1m, r_1y, spread_10y_repo):
+def _compute_debt_category_bi_call(cat_name, r_1y, spread_10y_repo, real_yield):
     if cat_name == "Liquid":
         return "Park / Tactical", "High liquidity & safety; ideal for overnight–6M cash"
     if cat_name == "Money Market":
@@ -481,18 +483,19 @@ def _compute_debt_category_bi_call(cat_name, r_1m, r_1y, spread_10y_repo):
             return "Accumulate (AAA)", "Attracts carry + spread with moderate duration"
         return "Hold / Selective", "Focus on high-grade AAA/sovereign-backed accrual"
     if cat_name == "Gilt / Long Dur.":
-        if spread_10y_repo >= 0.50:
-            return "Tactical / Rate Play", "High duration sensitivity; size for rate-cycle view only"
-        return "Cautious / Duration Risk", "High rate volatility; avoid for <6M or conservative cash"
+        if spread_10y_repo >= 0.50 and real_yield >= 1.50:
+            return "Tactical / Rate Play", "Supportive yield/real-rate cushion; size for rate-cycle view only"
+        return "Cautious / Duration Risk", "High rate sensitivity; avoid for <6M or conservative cash"
     return "Neutral", "Monitor rate & yield curve trend"
 
 
 def fetch_amfi_debt_categories(macro_manual=None):
-    """Builds debt category averages (not single-fund bias) across Liquid, Short, Corporate, PSU & Gilt."""
     macro_manual = macro_manual or {}
     repo_r = float(macro_manual.get("rbi_repo_rate", 6.50))
     gsec_10y = float(macro_manual.get("india_10y_gsec_approx", 6.85))
+    cpi_r = float(macro_manual.get("cpi_inflation_approx", 4.50))
     spread_10y_repo = round(gsec_10y - repo_r, 2)
+    real_yield = round(gsec_10y - cpi_r, 2)
 
     headers = {"User-Agent": "Mozilla/5.0"}
     category_summaries = []
@@ -525,6 +528,7 @@ def fetch_amfi_debt_categories(macro_manual=None):
                     clean_name = re.sub(
                         r"\s*-\s*Direct\s*(Plan)?\s*-\s*Growth.*$", "", raw_name, flags=re.I
                     ).strip()
+                    si_val, si_mode = _since_inception_detail(nav_data)
 
                     m = {
                         "category": cat_name,
@@ -538,7 +542,8 @@ def fetch_amfi_debt_categories(macro_manual=None):
                         "1Y": _nav_return_by_days(nav_data, 252),
                         "3Y_CAGR": _nav_cagr_by_years(nav_data, 3),
                         "5Y_CAGR": _nav_cagr_by_years(nav_data, 5),
-                        "since_inception": _since_inception_return(nav_data),
+                        "since_inception": si_val,
+                        "since_inception_mode": si_mode,
                     }
                     scheme_metrics.append(m)
                     scheme_samples.append(m)
@@ -554,17 +559,17 @@ def fetch_amfi_debt_categories(macro_manual=None):
             avg_3y = _safe_avg([s["3Y_CAGR"] for s in scheme_metrics])
             avg_5y = _safe_avg([s["5Y_CAGR"] for s in scheme_metrics])
             avg_si = _safe_avg([s["since_inception"] for s in scheme_metrics])
-            latest_dates = [s["nav_date"] for s in scheme_metrics if s.get("nav_date")]
-            latest_dt_str = latest_dates[0] if latest_dates else "—"
+            modes = [s["since_inception_mode"] for s in scheme_metrics if s.get("since_inception_mode")]
+            si_label_mode = "CAGR" if modes and all(md == "CAGR" for md in modes) else ("Mixed" if modes else "")
 
-            bi_call, bi_note = _compute_debt_category_bi_call(cat_name, avg_1m, avg_1y, spread_10y_repo)
+            bi_call, bi_note = _compute_debt_category_bi_call(cat_name, avg_1y, spread_10y_repo, real_yield)
 
             category_summaries.append({
                 "category": cat_name,
                 "schemes_count": len(scheme_metrics),
                 "avg_duration": cfg["avg_duration"],
+                "horizon_bucket": cfg["horizon_bucket"],
                 "horizon_fit": cfg["horizon_fit"],
-                "latest_nav_date": latest_dt_str,
                 "1W": avg_1w,
                 "1M": avg_1m,
                 "3M": avg_3m,
@@ -573,6 +578,7 @@ def fetch_amfi_debt_categories(macro_manual=None):
                 "3Y_CAGR": avg_3y,
                 "5Y_CAGR": avg_5y,
                 "since_inception": avg_si,
+                "since_inception_mode": si_label_mode,
                 "bi_call": bi_call,
                 "bi_note": bi_note,
                 "entry_point": cfg["entry_point"],
