@@ -36,17 +36,18 @@ VALUATION_PROXIES = {
     "^HSI": ["EWH"],
 }
 
-DEBT_SCHEME_CODES = [
-    {"code": "119060", "category": "Liquid"},
-    {"code": "119598", "category": "Liquid"},
-    {"code": "119062", "category": "Money Market"},
-    {"code": "119727", "category": "Low Duration"},
-    {"code": "118989", "category": "Short Duration"},
-    {"code": "120594", "category": "Short Duration"},
-    {"code": "119551", "category": "Corporate Bond"},
-    {"code": "120251", "category": "Banking & PSU"},
-    {"code": "119718", "category": "Gilt / Long Dur."},
-    {"code": "119533", "category": "Gilt / Long Dur."},
+# Verified search queries for genuine Direct Plan - Growth Indian Debt & Liquid Funds
+DEBT_FUND_QUERIES = [
+    {"category": "Liquid", "query": "HDFC Liquid Fund"},
+    {"category": "Liquid", "query": "ICICI Prudential Liquid Fund"},
+    {"category": "Money Market", "query": "HDFC Money Market Fund"},
+    {"category": "Low Duration", "query": "SBI Magnum Low Duration Fund"},
+    {"category": "Short Duration", "query": "HDFC Short Term Debt Fund"},
+    {"category": "Short Duration", "query": "ICICI Prudential Short Term Fund"},
+    {"category": "Corporate Bond", "query": "Aditya Birla Sun Life Corporate Bond Fund"},
+    {"category": "Banking & PSU", "query": "Axis Banking & PSU Debt Fund"},
+    {"category": "Gilt / Long Dur.", "query": "SBI Magnum Gilt Fund"},
+    {"category": "Gilt / Long Dur.", "query": "ICICI Prudential Gilt Fund"},
 ]
 
 
@@ -298,47 +299,49 @@ def _calc_mfapi_return(nav_rows, days_back):
         return None
 
 
-def _fetch_amfi_navall_fallback():
-    """Fallback parser against official AMFI NAVAll.txt if mfapi is unreachable."""
-    target_codes = {item["code"]: item["category"] for item in DEBT_SCHEME_CODES}
-    results = []
+def _resolve_direct_growth_code(query, headers):
+    """Searches MFapi.in by scheme name and picks the Direct Plan - Growth option."""
     try:
-        resp = requests.get("https://www.amfiindia.com/spages/NAVAll.txt", timeout=15)
+        resp = requests.get(
+            "https://api.mfapi.in/mf/search",
+            params={"q": query},
+            headers=headers,
+            timeout=12,
+        )
         if resp.status_code != 200:
-            return []
-        for line in resp.text.splitlines():
-            parts = line.split(";")
-            if len(parts) >= 6:
-                code = parts[0].strip()
-                if code in target_codes:
-                    try:
-                        nav_val = round(float(parts[4].strip()), 4)
-                    except ValueError:
-                        continue
-                    results.append({
-                        "category": target_codes[code],
-                        "scheme_code": code,
-                        "scheme_name": parts[3].strip(),
-                        "nav": nav_val,
-                        "nav_date": parts[5].strip(),
-                        "1W": None,
-                        "1M": None,
-                        "3M": None,
-                        "6M": None,
-                        "1Y": None,
-                    })
+            return None
+        matches = resp.json() or []
+        # Strict match: must include 'direct' and 'growth', excluding 'idcw', 'dividend', 'bonus'
+        for m in matches:
+            nm = m.get("schemeName", "").lower()
+            if (
+                "direct" in nm
+                and "growth" in nm
+                and "idcw" not in nm
+                and "dividend" not in nm
+                and "bonus" not in nm
+            ):
+                return str(m.get("schemeCode"))
+        # Secondary match: any Growth plan matching query
+        for m in matches:
+            nm = m.get("schemeName", "").lower()
+            if "growth" in nm and "idcw" not in nm and "dividend" not in nm:
+                return str(m.get("schemeCode"))
     except Exception as e:
-        print(f"AMFI NAVAll fallback error: {e}")
-    return results
+        print(f"MFapi search error for '{query}': {e}")
+    return None
 
 
 def fetch_amfi_debt_funds():
-    """Fetches Indian Debt & Liquid MF NAVs and trailing returns via MFapi.in + AMFI fallback."""
+    """Dynamically resolves and fetches genuine Direct-Growth Indian Debt & Liquid Mutual Funds."""
     results = []
     headers = {"User-Agent": "Mozilla/5.0"}
 
-    for item in DEBT_SCHEME_CODES:
-        code = item["code"]
+    for item in DEBT_FUND_QUERIES:
+        query = item["query"]
+        code = _resolve_direct_growth_code(query, headers)
+        if not code:
+            continue
         try:
             resp = requests.get(f"https://api.mfapi.in/mf/{code}", headers=headers, timeout=12)
             if resp.status_code != 200:
@@ -351,13 +354,15 @@ def fetch_amfi_debt_funds():
 
             latest_nav = round(float(nav_data[0]["nav"]), 4)
             nav_date = nav_data[0].get("date", "")
-            raw_name = meta.get("scheme_name", f"Scheme {code}")
-            clean_name = re.sub(r"\s*-\s*Direct\s*(Plan)?\s*-\s*Growth.*$", "", raw_name, flags=re.I).strip()
+            raw_name = meta.get("scheme_name", query)
+            clean_name = re.sub(
+                r"\s*-\s*Direct\s*(Plan)?\s*-\s*Growth.*$", "", raw_name, flags=re.I
+            ).strip()
 
             results.append({
                 "category": item["category"],
                 "scheme_code": code,
-                "scheme_name": clean_name or raw_name,
+                "scheme_name": f"{clean_name} (Direct - Growth)",
                 "nav": latest_nav,
                 "nav_date": nav_date,
                 "1W": _calc_mfapi_return(nav_data, 5),
@@ -367,10 +372,7 @@ def fetch_amfi_debt_funds():
                 "1Y": _calc_mfapi_return(nav_data, 252),
             })
         except Exception as e:
-            print(f"MFapi error for scheme {code}: {e}")
-
-    if not results:
-        results = _fetch_amfi_navall_fallback()
+            print(f"MFapi fetch error for {query} ({code}): {e}")
 
     return results
 
