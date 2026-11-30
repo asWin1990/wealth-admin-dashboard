@@ -54,6 +54,7 @@ benchmarks:
     "PowerGrid InvIT": "PGINVIT.NS"
 
 macro_manual:
+  cpi_inflation_approx: 4.50
   rbi_repo_rate: 6.50
   india_3m_tbill_approx: 6.55
   india_1y_gsec_approx: 6.65
