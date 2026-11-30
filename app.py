@@ -1,7 +1,7 @@
-import numpy as np
 import os
 import json
 from datetime import datetime, timezone, timedelta
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -71,7 +71,7 @@ def stance_cell_html(item):
     l_low = label.lower()
     if "strong buy" in l_low or "accumulate" in l_low:
         b_bg, b_fg, b_bd = "rgba(16,185,129,0.18)", "#34D399", "rgba(16,185,129,0.45)"
-    elif "trim" in l_low or "avoid" in l_low or "elevated fear" in l_low:
+    elif "trim" in l_low or "avoid" in l_low or "elevated fear" in l_low or "cautious" in l_low:
         b_bg, b_fg, b_bd = "rgba(239,68,68,0.18)", "#F87171", "rgba(239,68,68,0.45)"
     else:
         b_bg, b_fg, b_bd = "rgba(212,175,55,0.16)", "#F3D58D", "rgba(212,175,55,0.4)"
@@ -180,6 +180,7 @@ st.markdown(
         padding: 8px 10px; border-bottom: 1px solid rgba(255, 255, 255, 0.05);
         vertical-align: middle; white-space: nowrap;
     }
+    table.aura-tbl td.wrap { white-space: normal; min-width: 190px; }
     table.aura-tbl td.num {
         text-align: right; font-family: 'JetBrains Mono', monospace; font-size: 12px;
     }
@@ -204,7 +205,7 @@ def section_header(title, as_of_str):
 
 
 def trigger_refresh(status_note=""):
-    with st.spinner("Fetching live market data, AMFI debt NAVs & AI brief..."):
+    with st.spinner("Fetching live market data, AMFI debt category averages & AI brief..."):
         run_fetch()
         if os.environ.get("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY", None):
             if "GEMINI_API_KEY" not in os.environ and "GEMINI_API_KEY" in st.secrets:
@@ -243,7 +244,6 @@ with st.sidebar:
     st.divider()
     st.caption("Schedule: 8:30 AM & 4:30 PM IST (Mon–Fri)")
 
-# Automatic refresh check when snapshot is missing or older than selected threshold
 should_auto_fetch = False
 age_hours = None
 if not snapshot:
@@ -274,7 +274,8 @@ as_of_label = format_as_of(updated_str)
 ai = snapshot.get("ai_strategist", {})
 macro = snapshot.get("macro_manual", {})
 markets = snapshot.get("markets", {})
-amfi_debt = snapshot.get("amfi_debt_funds", [])
+debt_cats = snapshot.get("amfi_debt_categories", [])
+debt_schemes = snapshot.get("amfi_debt_funds", [])
 
 # --- HEADER & FRESHNESS SIGNAL ---
 col_h1, col_h2 = st.columns([4, 1])
@@ -297,8 +298,8 @@ with col_h2:
             """
             * **BI Stance:** Combines ETF-proxied **P/E**, **200-DMA trend**, **1M/3M momentum**, and **1Y Sharpe**.
             * **CAGR:** Compound Annual Growth Rate anchored to exact historical dates (`(End/Start)^(1/Years) - 1`).
+            * **Debt Category Calls:** Built from multi-scheme category averages, typical duration, yield-curve spread, and holding-period fit (e.g., Liquid/Short-Term for overnight–6M liquidity vs. Corporate/Gilt for longer/rate-cycle horizons).
             * **Sharpe (1Y):** `(1Y Return - Risk-Free Rate) / 1Y Annualized Volatility` (return-asset metric; omitted on VIX).
-            * **RSI (14):** 14-day momentum oscillator (`< 30` oversold, `> 70` overbought).
             """
         )
 
@@ -565,21 +566,38 @@ with tab3:
         fig_yc.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(17,25,40,0.5)")
         st.plotly_chart(fig_yc, use_container_width=True)
 
-    section_header("AMFI Indian Debt & Liquid Mutual Fund NAVs", as_of_label)
-    if amfi_debt:
-        mf_rows = []
-        for f in amfi_debt:
-            mf_rows.append(
+    section_header("AMFI Debt Category Averages, Duration & BI Playbook", as_of_label)
+    with st.expander("📘 How BI Determines Debt Category Calls & Entry/Exit Logic"):
+        st.markdown(
+            """
+            * **Category Average vs. Single Scheme:** Each category aggregates multiple Direct–Growth schemes to reduce single-fund bias and highlight category-wide momentum (**1W–1Y**), multi-year compounding (**3Y/5Y CAGR**), and **Since Inception** returns.
+            * **Duration & Horizon Fit:** Short-tenor/low-sensitivity buckets (**Liquid, Money Market, Short Duration**) fit **overnight to 6-month** liquidity/tactical parking or short horizons, while longer-duration buckets (**Corporate Bond, Banking & PSU, Gilt**) carry higher rate sensitivity and suit longer or rate-cycle-aligned horizons.
+            * **Entry & Exit Discipline:** Entry improves when yields/carry are attractive and curve/rate risk aligns with horizon; exit/trim triggers on yield spikes (for duration), spread compression, or liquidity needs.
+            """
+        )
+
+    if debt_cats:
+        cat_rows = []
+        for dc in debt_cats:
+            stance_item = {"bi_stance": dc.get("bi_call", "Hold"), "bi_reasoning": dc.get("bi_note", "")}
+            cat_rows.append(
                 f"<tr>"
-                f"<td><span class='badge'>{f.get('category', '')}</span></td>"
-                f"<td style='font-weight:600;color:#F8FAFC;'>{f.get('scheme_name', '')}</td>"
-                f"<td class='num'>₹{float(f.get('nav', 0)):,.4f}</td>"
-                f"<td class='num'>{f.get('nav_date', '—')}</td>"
-                f"<td class='num'>{pct_badge_html(f.get('1W'))}</td>"
-                f"<td class='num'>{pct_badge_html(f.get('1M'))}</td>"
-                f"<td class='num'>{pct_badge_html(f.get('3M'))}</td>"
-                f"<td class='num'>{pct_badge_html(f.get('6M'))}</td>"
-                f"<td class='num'>{pct_badge_html(f.get('1Y'))}</td>"
+                f"<td><span class='badge'>{dc.get('category', '')}</span><div style='font-size:10.5px;color:#94A3B8;margin-top:2px;'>{dc.get('schemes_count', 0)} funds</div></td>"
+                f"<td class='num'>{dc.get('avg_duration', '—')}</td>"
+                f"<td class='wrap' style='color:#CBD5E1;font-size:11.5px;'>{dc.get('horizon_fit', '—')}</td>"
+                f"<td class='num'>{pct_badge_html(dc.get('1W'))}</td>"
+                f"<td class='num'>{pct_badge_html(dc.get('1M'))}</td>"
+                f"<td class='num'>{pct_badge_html(dc.get('3M'))}</td>"
+                f"<td class='num'>{pct_badge_html(dc.get('6M'))}</td>"
+                f"<td class='num'>{pct_badge_html(dc.get('1Y'))}</td>"
+                f"<td class='num'>{pct_badge_html(dc.get('3Y_CAGR'))}</td>"
+                f"<td class='num'>{pct_badge_html(dc.get('5Y_CAGR'))}</td>"
+                f"<td class='num'>{pct_badge_html(dc.get('since_inception'))}</td>"
+                f"<td>{stance_cell_html(stance_item)}</td>"
+                f"<td class='wrap' style='font-size:11.5px;color:#CBD5E1;'>"
+                f"<div><strong style='color:#34D399;'>In:</strong> {dc.get('entry_point', '')}</div>"
+                f"<div style='margin-top:3px;'><strong style='color:#F87171;'>Out:</strong> {dc.get('exit_point', '')}</div>"
+                f"</td>"
                 f"</tr>"
             )
         st.markdown(
@@ -589,24 +607,67 @@ with tab3:
                 <thead>
                   <tr>
                     <th>Category</th>
-                    <th>Scheme Name</th>
-                    <th class="num">NAV</th>
-                    <th class="num">NAV Date</th>
+                    <th class="num">Avg Dur.</th>
+                    <th>Horizon Fit</th>
                     <th class="num">1W</th>
                     <th class="num">1M</th>
                     <th class="num">3M</th>
                     <th class="num">6M</th>
                     <th class="num">1Y</th>
+                    <th class="num">3Y CAGR</th>
+                    <th class="num">5Y CAGR</th>
+                    <th class="num">Since Incep.</th>
+                    <th>BI Category Call</th>
+                    <th>Entry / Exit Points</th>
                   </tr>
                 </thead>
-                <tbody>{"".join(mf_rows)}</tbody>
+                <tbody>{"".join(cat_rows)}</tbody>
               </table>
             </div>
             """,
             unsafe_allow_html=True,
         )
+
+        if debt_schemes:
+            with st.expander("🔎 Underlying Direct-Growth Schemes Used in Category Averages"):
+                mf_rows = []
+                for f in debt_schemes:
+                    mf_rows.append(
+                        f"<tr>"
+                        f"<td><span class='badge'>{f.get('category', '')}</span></td>"
+                        f"<td style='font-weight:600;color:#F8FAFC;'>{f.get('scheme_name', '')}</td>"
+                        f"<td class='num'>₹{float(f.get('nav', 0)):,.4f}</td>"
+                        f"<td class='num'>{f.get('nav_date', '—')}</td>"
+                        f"<td class='num'>{pct_badge_html(f.get('1M'))}</td>"
+                        f"<td class='num'>{pct_badge_html(f.get('1Y'))}</td>"
+                        f"<td class='num'>{pct_badge_html(f.get('3Y_CAGR'))}</td>"
+                        f"<td class='num'>{pct_badge_html(f.get('since_inception'))}</td>"
+                        f"</tr>"
+                    )
+                st.markdown(
+                    f"""
+                    <div class="aura-tbl-wrap">
+                      <table class="aura-tbl">
+                        <thead>
+                          <tr>
+                            <th>Category</th>
+                            <th>Scheme Name</th>
+                            <th class="num">NAV</th>
+                            <th class="num">NAV Date</th>
+                            <th class="num">1M</th>
+                            <th class="num">1Y</th>
+                            <th class="num">3Y CAGR</th>
+                            <th class="num">Since Incep.</th>
+                          </tr>
+                        </thead>
+                        <tbody>{"".join(mf_rows)}</tbody>
+                      </table>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
     else:
-        st.info("No AMFI debt NAV rows loaded yet. Click **🔄 Refresh Live Data & AI** in the sidebar.")
+        st.info("No AMFI debt category averages loaded yet. Click **🔄 Refresh Live Data & AI** in the sidebar.")
 
 with tab4:
     section_header("Global Markets", as_of_label)
